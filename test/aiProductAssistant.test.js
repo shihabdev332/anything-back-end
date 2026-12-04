@@ -120,13 +120,20 @@ test("chat catalog search can rank partial matches without loosening storefront 
   assert.match(queryShape, /\$or/);
 });
 
-test("ordinary conversation stays conversational and does not search the catalog", async () => {
+test("ordinary conversation allows a natural low-pressure shopping invitation without catalog requests", async () => {
   let queries = 0;
   Product.find = () => { queries += 1; return makeQuery([sampleProduct]); };
-  await withGroqMock(async (request) => ({ choices: [{ message: { content: "Oof, sounds like today took a lot out of you. Want to tell me what happened?" } }] }), async () => {
+  await withGroqMock(async (request) => {
+    assert.match(request.messages[0].content, /thoughtful sales associate/i);
+    assert.match(request.messages[0].content, /answer warmly and helpfully first/i);
+    assert.match(request.messages[0].content, /genuine conversational bridge/i);
+    assert.match(request.messages[0].content, /skip the sales invitation if it would feel forced/i);
+    return { choices: [{ message: { content: "Oof, sounds like today took a lot out of you. Want to tell me what happened? If you'd like to browse later, I can help you find something useful." } }] };
+  }, async () => {
     const response = await invokeChat({ message: "I had a long day", history: [] });
     assert.equal(response.statusCode, 200);
     assert.match(response.body.reply, /Want to tell me what happened/i);
+    assert.match(response.body.reply, /browse later/i);
     assert.deepEqual(response.body.products, []);
     assert.equal(queries, 0);
   });
