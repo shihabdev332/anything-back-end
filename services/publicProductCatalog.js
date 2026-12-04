@@ -169,14 +169,26 @@ const tokenize = (text) => {
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const synonymGroups = [
+  ["phone", "phones", "mobile", "mobiles", "smartphone", "smartphones", "cellphone", "cellphones"],
+  ["laptop", "laptops", "notebook", "notebooks"],
+  ["tv", "television", "televisions"],
+  ["earbud", "earbuds", "earphone", "earphones", "headphone", "headphones", "headset", "headsets"],
+  ["fridge", "fridges", "refrigerator", "refrigerators"],
+];
+const synonymMap = new Map(synonymGroups.flatMap((group) => group.map((term) => [term, group])));
+
 const getTermVariants = (term) => {
-  const variants = new Set([term]);
-  if (/ies$/i.test(term) && term.length > 4) variants.add(`${term.slice(0, -3)}y`);
-  else if (/(?:ches|shes|xes|zes)$/i.test(term) && term.length > 4) variants.add(term.slice(0, -2));
-  else if (/s$/i.test(term) && !/ss$/i.test(term) && term.length > 3) variants.add(term.slice(0, -1));
-  else if (term.length > 2) {
-    variants.add(/[^aeiou]y$/i.test(term) ? `${term.slice(0, -1)}ies` : `${term}s`);
-    if (/(?:ch|sh|x|z|o)$/i.test(term)) variants.add(`${term}es`);
+  const variants = new Set();
+  for (const alias of synonymMap.get(term) || [term]) {
+    variants.add(alias);
+    if (/ies$/i.test(alias) && alias.length > 4) variants.add(`${alias.slice(0, -3)}y`);
+    else if (/(?:ches|shes|xes|zes)$/i.test(alias) && alias.length > 4) variants.add(alias.slice(0, -2));
+    else if (/s$/i.test(alias) && !/ss$/i.test(alias) && alias.length > 3) variants.add(alias.slice(0, -1));
+    else if (alias.length > 2) {
+      variants.add(/[^aeiou]y$/i.test(alias) ? `${alias.slice(0, -1)}ies` : `${alias}s`);
+      if (/(?:ch|sh|x|z|o)$/i.test(alias)) variants.add(`${alias}es`);
+    }
   }
   return [...variants];
 };
@@ -253,9 +265,13 @@ export const searchPublicProducts = async ({
   minPrice,
   maxPrice,
   inStock,
+  matchAny = false,
+  rankForRecommendation = false,
   limit = 6,
   cursor,
 } = {}) => {
+  if (typeof matchAny !== "boolean") throw new TypeError("Product search match mode must be a boolean.");
+  if (typeof rankForRecommendation !== "boolean") throw new TypeError("Product recommendation ranking must be a boolean.");
   const terms = tokenize(text);
   const cleanCategory = validateOptionalText(category, "Category");
   const cleanBrand = validateOptionalText(brand, "Brand");
@@ -276,11 +292,12 @@ export const searchPublicProducts = async ({
   if (terms.length) {
     // Every meaningful query term must occur somewhere in the public product
     // fields. Matching any one word was returning unrelated, newer listings.
-    conditions.push({ $and: terms.map((term) => ({
+    const termConditions = terms.map((term) => ({
       $or: searchableFields.map((field) => ({
         [field]: new RegExp(`(?:${getTermVariants(term).map(escapeRegex).join("|")})`, "i"),
       })),
-    })) });
+    }));
+    conditions.push(matchAny ? { $or: termConditions } : { $and: termConditions });
   }
   if (cleanCategory) conditions.push({ category: new RegExp(`^${escapeRegex(cleanCategory)}$`, "i") });
   if (cleanBrand) conditions.push({ brand: new RegExp(`^${escapeRegex(cleanBrand)}$`, "i") });
@@ -299,13 +316,14 @@ export const searchPublicProducts = async ({
   // There is no separate publish flag: isAvailable controls listing visibility,
   // while stock zero remains a visible item that can be reported as out of stock.
   const filter = conditions.length > 1 ? { $and: conditions } : conditions[0] || {};
+  const candidateLimit = matchAny ? 100 : safeLimit + 1;
   const candidates = await Product.find(filter)
     .select(PUBLIC_PRODUCT_FIELDS)
     .sort({ createdAt: -1, _id: -1 })
-    .limit(safeLimit + 1)
+    .limit(candidateLimit)
     .lean();
 
-  const hasMore = candidates.length > safeLimit;
+  const hasMore = !matchAny && candidates.length > safeLimit;
   if (hasMore) candidates.pop();
   const lastCandidate = candidates.at(-1);
   const nextCursor = hasMore && lastCandidate?.createdAt && mongoose.isValidObjectId(lastCandidate._id)
@@ -314,10 +332,31 @@ export const searchPublicProducts = async ({
 
   const ranked = candidates
     .map((product) => ({ product, ...relevanceScore(product, terms) }))
-    .filter(({ matchedTerms }) => !terms.length || matchedTerms === terms.length)
-    .sort((left, right) => right.score - left.score ||
-      new Date(right.product.createdAt || 0) - new Date(left.product.createdAt || 0) ||
-      String(right.product._id).localeCompare(String(left.product._id)));
+    .filter(({ matchedTerms }) => !terms.length || (matchAny ? matchedTerms > 0 : matchedTerms === terms.length))
+    .sort((left, right) => {
+      const relevance = right.score - left.score;
+      if (relevance) return relevance;
+
+      if (rankForRecommendation) {
+        const valueScore = ({ product }) => {
+          const rating = Number(product.rating);
+          const reviews = Number(product.numReviews) || 0;
+          const price = Number(product.price);
+          const discount = Math.max(0, Math.min(100, Number(product.discountedPercentage) || 0));
+          const ratingValue = Number.isFinite(rating) ? rating / 5 : 0.5;
+          const reviewValue = Math.min(Math.log10(reviews + 1) / 3, 1);
+          const budgetValue = maximum !== undefined && Number.isFinite(price)
+            ? Math.max(0, 1 - price / Math.max(maximum, 1))
+            : 0;
+          return ratingValue * 0.55 + reviewValue * 0.15 + discount / 100 * 0.15 + budgetValue * 0.15;
+        };
+        const valueDifference = valueScore(right) - valueScore(left);
+        if (valueDifference) return valueDifference;
+      }
+
+      return new Date(right.product.createdAt || 0) - new Date(left.product.createdAt || 0) ||
+        String(right.product._id).localeCompare(String(left.product._id));
+    });
   return {
     products: ranked.slice(0, safeLimit).map(({ product }) => toPublicProduct(product)),
     nextCursor,
